@@ -384,7 +384,11 @@ def node_core_string(node):
     if "down" in state or "fail" in state:
         return SYMBOL_DOWN * node.total
     if "drain" in state:
-        return SYMBOL_DRAIN * node.total
+        # A draining/drained node can still run jobs that were already active
+        # when the drain was requested. Keep those allocated CPUs visible and
+        # mark only the CPUs that are no longer available for new jobs.
+        allocated = min(max(0, node.allocated), node.total)
+        return SYMBOL_ALLOC * allocated + SYMBOL_DRAIN * (node.total - allocated)
     if "maint" in state:
         return SYMBOL_MAINT * node.total
     return (

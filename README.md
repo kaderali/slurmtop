@@ -96,5 +96,5 @@ Werte. Eine leere Eingabe entfernt den jeweiligen Filter.
 | `#` | CPU belegt |
 | `!` | CPU in einem sonstigen Zustand |
 | `X` | Node nicht verfügbar |
-| `D` | Node gedraint |
+| `D` | CPU auf einem gedrainten Node nicht mehr neu belegbar |
 | `M` | Node in Wartung |
