@@ -3,6 +3,8 @@
 import argparse
 import curses
 import math
+import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -45,6 +47,9 @@ class Job:
     cpus: int
     reason_or_nodelist: str
     source_order: int = 0
+    # squeue's %i is the user-facing array ID (for example 123_7), while %A
+    # is the concrete job allocation ID expected by sstat.
+    stats_jobid: Optional[str] = None
 
     cpu_percent: Optional[float] = None
     mem_total_kib: Optional[float] = None
@@ -53,19 +58,26 @@ class Job:
     mem_reserved_kib: Optional[float] = None
 
 
-def run_command(args):
+def run_command_result(args):
     try:
         proc = subprocess.run(
             args,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=10,
             check=False,
         )
-        return proc.stdout if proc.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return proc.stdout, proc.stderr, proc.returncode
+    except OSError as error:
+        return "", str(error), 127
+    except subprocess.TimeoutExpired:
+        return "", "command timed out", 124
+
+
+def run_command(args):
+    stdout, _stderr, returncode = run_command_result(args)
+    return stdout if returncode == 0 else ""
 
 
 def read_nodes():
@@ -91,16 +103,17 @@ def read_nodes():
 def read_jobs(job_state, user_filter=None, partition_filter=None):
     output = run_command([
         "squeue", "-h", "-t", job_state,
-        "-o", "%i|%u|%P|%j|%T|%M|%D|%C|%R",
+        "-o", "%i|%A|%u|%P|%j|%T|%M|%D|%C|%R",
     ])
 
     jobs = []
     for order, line in enumerate(output.splitlines()):
-        parts = line.rstrip().split("|", 8)
-        if len(parts) != 9:
+        parts = line.rstrip().split("|", 9)
+        if len(parts) != 10:
             continue
 
-        jobid, user, partition, name, state, elapsed, nodes, cpus, reason = parts
+        (jobid, stats_jobid, user, partition, name, state, elapsed, nodes,
+         cpus, reason) = parts
         partition = partition.rstrip("*")
 
         if user_filter and user not in user_filter:
@@ -128,6 +141,7 @@ def read_jobs(job_state, user_filter=None, partition_filter=None):
             cpus=ncpus,
             reason_or_nodelist=reason,
             source_order=order,
+            stats_jobid=stats_jobid,
         ))
 
     read_job_memory_reservations(jobs)
@@ -182,21 +196,38 @@ def read_job_statistics(jobs):
     if not jobs:
         return
 
-    jobids = ",".join(j.jobid for j in jobs)
-    output = run_command([
+    # slurmd deliberately rejects live statistics requests for other users'
+    # jobs. Avoid thousands of pointless RPCs (especially for job arrays).
+    if os.geteuid() != 0:
+        try:
+            username = pwd.getpwuid(os.geteuid()).pw_name
+        except (KeyError, OSError):
+            return
+        jobs = [job for job in jobs if job.user == username]
+        if not jobs:
+            return
+
+    jobids = ",".join(j.stats_jobid or j.jobid for j in jobs)
+    command = [
         "sstat", "-a", "-n", "-P", "-j", jobids,
         "--format=JobID,AveCPU,AveRSS,MaxRSS,NTasks,TRESUsageInTot",
-    ])
+    ]
+    output, error, returncode = run_command_result(command)
 
     # TRESUsageInTot is available on supported modern Slurm releases, but a
     # single unknown format field makes older sstat versions reject the whole
-    # request. Retry without it so CPU and the estimated RSS remain useful.
-    has_tres_usage = bool(output)
-    if not output:
-        output = run_command([
+    # request. Retry only for that error; an empty successful result commonly
+    # just means that no active steps exist and must not double the RPC load.
+    has_tres_usage = returncode == 0
+    if returncode != 0 and "Invalid field requested" in error:
+        output, _error, returncode = run_command_result([
             "sstat", "-a", "-n", "-P", "-j", jobids,
             "--format=JobID,AveCPU,AveRSS,MaxRSS,NTasks",
         ])
+        has_tres_usage = False
+
+    if returncode != 0:
+        return
 
     stats = {}
 
@@ -245,7 +276,7 @@ def read_job_statistics(jobs):
                 entry["max_rss"] = max(entry["max_rss"], max_rss_kib)
 
     for job in jobs:
-        st = stats.get(job.jobid)
+        st = stats.get(job.stats_jobid or job.jobid) or stats.get(job.jobid)
         if not st:
             continue
 
