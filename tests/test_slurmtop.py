@@ -29,13 +29,11 @@ def job(jobid="123", user="alice", stats_jobid=None, cpus=4):
 
 class JobReadingTests(unittest.TestCase):
     def test_array_job_keeps_display_and_concrete_statistics_ids(self):
-        queue_output = (
-            "21116_850|21976|alice|cpu|work|PENDING|0:00|1|4|Priority\n"
+        queue_output = slurmtop.SEPARATOR.join(
+            "21116_850 21976 alice cpu PENDING 0:00 1 4 N/A Priority work".split()
         )
 
-        with mock.patch.object(
-            slurmtop, "run_command", side_effect=[queue_output, ""]
-        ):
+        with mock.patch.object(slurmtop, "run_command", return_value=queue_output):
             jobs = slurmtop.read_jobs("PENDING")
 
         self.assertEqual(jobs[0].jobid, "21116_850")

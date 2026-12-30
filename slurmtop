@@ -2,14 +2,20 @@
 
 import argparse
 import curses
+import json
 import math
+import queue
+import stat
+import sys
+import tempfile
+import threading
 import os
 import pwd
 import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 DEFAULT_INTERVAL = 2.0
@@ -33,6 +39,8 @@ class Node:
     idle: int
     other: int
     total: int
+    memory_mib: Optional[int] = None
+    free_mib: Optional[int] = None
 
 
 @dataclass
@@ -56,64 +64,107 @@ class Job:
     mem_per_cpu_kib: Optional[float] = None
     max_rss_kib: Optional[float] = None
     mem_reserved_kib: Optional[float] = None
+    started: str = ""
+    gpu_percent: Optional[float] = None
+    gpu_mem_kib: Optional[float] = None
+    cpu_seconds: Optional[float] = None
+    steps: tuple = ()
+    sampled: Optional[float] = None
+    interval_cpu: bool = False
+    stale: bool = False
+
+    @property
+    def key(self):
+        return (self.stats_jobid or self.jobid, self.jobid, self.user, self.started)
+
+
+class QueryError(Exception):
+    """A failed refresh, distinct from a successful empty result."""
+
+
+_process_lock = threading.Lock()
+_processes = set()
+_stopping = False
+
+
+def stop_commands():
+    """Cancel outstanding clients before the terminal process exits."""
+    global _stopping
+    with _process_lock:
+        _stopping = True
+        pending = list(_processes)
+    for proc in pending:
+        proc.kill()
+    for proc in pending:
+        proc.wait()
 
 
 def run_command_result(args):
     try:
-        proc = subprocess.run(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        return proc.stdout, proc.stderr, proc.returncode
+        with _process_lock:
+            if _stopping:
+                return "", "shutting down", 125
+            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, errors="replace")
+            _processes.add(proc)
+        try:
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except KeyboardInterrupt:
+                proc.kill()
+                proc.wait()
+                raise
+            return stdout, stderr, proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return "", "command timed out", 124
+        finally:
+            with _process_lock:
+                _processes.discard(proc)
     except OSError as error:
         return "", str(error), 127
-    except subprocess.TimeoutExpired:
-        return "", "command timed out", 124
 
 
 def run_command(args):
-    stdout, _stderr, returncode = run_command_result(args)
-    return stdout if returncode == 0 else ""
+    stdout, stderr, code = run_command_result(args)
+    if code:
+        raise QueryError(f"{args[0]}: {stderr.strip()[:80] or code}")
+    return stdout
+
+
+def mib(value):
+    return int(value) if value.isdecimal() and int(value) < 2**63 else None
 
 
 def read_nodes():
-    output = run_command(["sinfo", "-N", "-h", "-o", "%N|%T|%C"])
+    output = run_command(["sinfo", "-N", "-h", "-o", "%N|%T|%C|%m|%e"])
     nodes = {}
-
     for line in output.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) != 3:
+        if not line.strip():
             continue
-
-        name, state, cpuinfo = parts
-        try:
-            alloc, idle, other, total = [int(x) for x in cpuinfo.split("/")]
-        except (ValueError, TypeError):
-            continue
-
-        nodes[name] = Node(name, state, alloc, idle, other, total)
-
+        name, state, cpuinfo, memory, free = line.strip().split("|")
+        alloc, idle, other, total = map(int, cpuinfo.split("/"))
+        nodes[name] = Node(name, state, alloc, idle, other, total, mib(memory), mib(free))
     return sorted(nodes.values(), key=lambda n: natural_sort_key(n.name))
 
 
+# A pipe is a valid character in a job name. Keep the name last as well.
+SEPARATOR = "\x1f"
+
+
 def read_jobs(job_state, user_filter=None, partition_filter=None):
+    fields = "%i %A %u %P %T %M %D %C %S %R %j".split()
     output = run_command([
-        "squeue", "-h", "-t", job_state,
-        "-o", "%i|%A|%u|%P|%j|%T|%M|%D|%C|%R",
+        "squeue", "-h", "-t", job_state, "-o", SEPARATOR.join(fields),
     ])
 
     jobs = []
-    for order, line in enumerate(output.splitlines()):
-        parts = line.rstrip().split("|", 9)
-        if len(parts) != 10:
+    for order, line in enumerate(output.split("\n")):
+        if not line.strip():
             continue
-
-        (jobid, stats_jobid, user, partition, name, state, elapsed, nodes,
-         cpus, reason) = parts
+        (jobid, stats_jobid, user, partition, state, elapsed, nodes,
+         cpus, started, reason, name) = line.split(SEPARATOR, 10)
         partition = partition.rstrip("*")
 
         if user_filter and user not in user_filter:
@@ -141,47 +192,34 @@ def read_jobs(job_state, user_filter=None, partition_filter=None):
             cpus=ncpus,
             reason_or_nodelist=reason,
             source_order=order,
-            stats_jobid=stats_jobid,
+            stats_jobid=stats_jobid, started=started,
         ))
-
-    read_job_memory_reservations(jobs)
-    if job_state == "RUNNING":
-        read_job_statistics(jobs)
 
     return jobs
 
 
-def read_job_memory_reservations(jobs):
-    """Read total memory TRES allocated/reserved for each job.
-
-    squeue's long field 'tres-alloc' is allocated TRES for running jobs and
-    requested TRES for jobs that have not started. We use its mem= value as
-    the job-level memory reservation/allocation.
-    """
-    if not jobs:
-        return
-
-    jobids = ",".join(j.jobid for j in jobs)
+def read_reservations(state):
     output = run_command([
-        "squeue", "-h", f"--jobs={jobids}",
-        "--Format=JobID:64,tres-alloc:256",
+        "squeue", "-h", "-t", state, "--Format=JobID:128,tres-alloc:512",
     ])
-
     reservations = {}
     for line in output.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
-            continue
-        jobid, tres = parts
-        match = re.search(r"(?:^|,)mem=([^,]+)", tres)
-        if match:
-            reservations[jobid] = parse_memory(match.group(1))
-
-    for job in jobs:
-        job.mem_reserved_kib = reservations.get(job.jobid)
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            amount = parse_tres_memory(parts[1])
+            if amount is not None:
+                reservations[parts[0]] = amount
+    if output.strip() and not reservations:
+        raise QueryError("No readable memory reservations")
+    return reservations
 
 
-def read_job_statistics(jobs):
+@dataclass
+class Capabilities:
+    tres: bool = True
+
+
+def read_job_statistics(jobs, capabilities=None):
     """Collect live job accounting data from sstat.
 
     For each active step, TRESUsageInTot's mem value is the current total RSS
@@ -207,28 +245,28 @@ def read_job_statistics(jobs):
         if not jobs:
             return
 
-    jobids = ",".join(j.stats_jobid or j.jobid for j in jobs)
-    command = [
-        "sstat", "-a", "-n", "-P", "-j", jobids,
-        "--format=JobID,AveCPU,AveRSS,MaxRSS,NTasks,TRESUsageInTot",
-    ]
-    output, error, returncode = run_command_result(command)
-
-    # TRESUsageInTot is available on supported modern Slurm releases, but a
-    # single unknown format field makes older sstat versions reject the whole
-    # request. Retry only for that error; an empty successful result commonly
-    # just means that no active steps exist and must not double the RPC load.
-    has_tres_usage = returncode == 0
-    if returncode != 0 and "Invalid field requested" in error:
-        output, _error, returncode = run_command_result([
-            "sstat", "-a", "-n", "-P", "-j", jobids,
-            "--format=JobID,AveCPU,AveRSS,MaxRSS,NTasks",
-        ])
-        has_tres_usage = False
-
-    if returncode != 0:
+    # Never substitute an array expression for a missing allocation ID.
+    ids = list(dict.fromkeys(j.key[0] for j in jobs if re.fullmatch(r"[0-9]+", j.key[0])))
+    if not ids:
         return
+    capabilities = capabilities or Capabilities()
+    # Limit the size of each argv entry even for very large queues.
+    for offset in range(0, len(ids), 5000):
+        batch = ",".join(ids[offset:offset + 5000])
+        command = ["sstat", "-a", "-n", "-P", "-j", batch]
+        fields = "--format=JobID,AveCPU,AveRSS,MaxRSS,NTasks"
+        fmt = fields + ",TRESUsageInTot" if capabilities.tres else fields
+        output, error, code = run_command_result(command + [fmt])
+        if (code and capabilities.tres and "Invalid field requested" in error
+                and "tresusageintot" in error.lower()):
+            capabilities.tres = False
+            output, error, code = run_command_result(command + [fields])
+        if code:
+            raise QueryError(f"sstat: {error.strip()[:80] or code}")
+        apply_statistics(jobs, output, capabilities.tres)
 
+
+def apply_statistics(jobs, output, has_tres_usage):
     stats = {}
 
     for line in output.splitlines():
@@ -251,6 +289,9 @@ def read_job_statistics(jobs):
         total_rss_kib = parse_tres_memory(tres_usage)
 
         entry = stats.setdefault(base_jobid, {
+            "steps": [],
+            "gpu_percent": None,
+            "gpu_mem_kib": None,
             "cpu_seconds_total": 0.0,
             "have_cpu": False,
             "rss_total": 0.0,
@@ -258,7 +299,17 @@ def read_job_statistics(jobs):
             "max_rss": None,
         })
 
+        for item in tres_usage.split(","):
+            key, _, value = item.partition("=")
+            if key.strip() == "gres/gpumem":
+                amount = parse_memory(value)
+                if amount is not None:
+                    entry["gpu_mem_kib"] = (entry["gpu_mem_kib"] or 0) + amount
+            elif key.strip() == "gres/gpuutil" and re.fullmatch(r"\d+(?:\.\d+)?", value):
+                entry["gpu_percent"] = (entry["gpu_percent"] or 0) + float(value)
+
         if cpu_seconds is not None and ntasks > 0:
+            entry["steps"].append((jobstep, ntasks))
             entry["cpu_seconds_total"] += cpu_seconds * ntasks
             entry["have_cpu"] = True
 
@@ -286,6 +337,11 @@ def read_job_statistics(jobs):
                 job.mem_per_cpu_kib = st["rss_total"] / job.cpus
 
         job.max_rss_kib = st["max_rss"]
+        job.gpu_mem_kib = st["gpu_mem_kib"]
+        job.gpu_percent = st["gpu_percent"]
+        if st["have_cpu"]:
+            job.cpu_seconds = st["cpu_seconds_total"]
+            job.steps = tuple(sorted(st["steps"]))
 
         elapsed_seconds = parse_slurm_time(job.elapsed)
         if (
@@ -429,6 +485,281 @@ def node_core_string(node):
     )
 
 
+METRICS = ("cpu_percent", "cpu_seconds", "mem_total_kib", "max_rss_kib",
+           "gpu_percent", "gpu_mem_kib")
+
+
+def update_cpu(current, previous):
+    """Use a delta only for compatible active steps and a positive time span."""
+    if (previous is None or current.cpu_seconds is None or previous.cpu_seconds is None
+            or current.steps != previous.steps or current.cpus != previous.cpus
+            or current.cpus <= 0 or current.cpu_seconds < previous.cpu_seconds):
+        return
+    elapsed = current.sampled - previous.sampled
+    if elapsed > 0:
+        current.cpu_percent = (100 * (current.cpu_seconds - previous.cpu_seconds)
+                               / (elapsed * current.cpus))
+        current.interval_cpu = True
+
+
+class Poll:
+    """One outstanding call per source. Only the UI consumes returned data."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.due = 0
+        self.busy = False
+        self.error = ""
+        self.success = None
+        self.results = queue.Queue()
+
+    def start(self, function, *args):
+        if self.busy or time.monotonic() < self.due:
+            return
+        self.busy = True
+
+        def run():
+            try:
+                result, error = function(*args), ""
+            except Exception as exc:
+                result, error = None, str(exc) or type(exc).__name__
+            self.results.put((time.monotonic(), result, error))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def finish(self, accept):
+        try:
+            completed, result, self.error = self.results.get_nowait()
+        except queue.Empty:
+            return False
+        self.busy = False
+        self.due = completed + self.interval
+        if not self.error:
+            self.success = completed
+            accept(result)
+        return True
+
+
+class Monitor:
+    def __init__(self, mode, interval, stats_interval, snapshot=None):
+        self.state = "PENDING" if mode == "queued" else "RUNNING"
+        self.snapshot = snapshot
+        self.capabilities = Capabilities()
+        self.nodes = []
+        self.jobs = []
+        self.cache = {}
+        self.reservations = {}
+        self.missing_reservations = set()
+        self.sources = {}
+        if mode in ("dashboard", "nodes"):
+            self.sources["nodes"] = Poll(interval)
+        if mode != "nodes":
+            self.sources["jobs"] = Poll(interval)
+            self.sources["memres"] = Poll(30)
+        if mode in ("dashboard", "running"):
+            self.sources["stats"] = Poll(stats_interval)
+
+    def set_jobs(self, jobs):
+        self.jobs = jobs
+        live = {j.key for j in jobs}
+        self.cache = {k: v for k, v in self.cache.items() if k in live}
+        self.missing_reservations.intersection_update(live)
+        self.reservations = {k: v for k, v in self.reservations.items() if k in live}
+
+    def set_reservations(self, result):
+        self.missing_reservations.clear()
+        for j in self.jobs:
+            amount = result.get(j.jobid, result.get(j.key[0]))
+            if amount is not None:
+                self.reservations[j.key] = amount
+            elif j.key in self.reservations:
+                self.missing_reservations.add(j.key)
+
+    def measure(self, jobs):
+        if self.snapshot:
+            return read_snapshot(self.snapshot, jobs)
+        read_job_statistics(jobs, self.capabilities)
+        now = time.time()
+        for j in jobs:
+            if any(getattr(j, field) is not None for field in METRICS):
+                j.sampled = now
+        return jobs
+
+    def set_stats(self, samples):
+        live = {j.key for j in self.jobs}
+        for j in samples:
+            if j.key not in live:
+                continue
+            old = self.cache.get(j.key)
+            if j.sampled is None:
+                if old:
+                    old.stale = True
+                continue
+            if old and j.sampled <= old.sampled:
+                continue
+            if not self.snapshot:
+                update_cpu(j, old)
+            self.cache[j.key] = j
+
+    def filtered(self, users, partitions):
+        return [j for j in self.jobs if (not users or j.user in users)
+                and (not partitions or j.partition in partitions)]
+
+    def tick(self, users, partitions):
+        changed = False
+        for name, poll in self.sources.items():
+            if name == "nodes":
+                changed |= poll.finish(lambda data: setattr(self, "nodes", data))
+                poll.start(read_nodes)
+            elif name == "jobs":
+                changed |= poll.finish(self.set_jobs)
+                poll.start(read_jobs, self.state)
+            elif name == "memres":
+                changed |= poll.finish(self.set_reservations)
+                if self.jobs:
+                    poll.start(read_reservations, self.state)
+            else:
+                changed |= poll.finish(self.set_stats)
+                if not poll.busy and time.monotonic() >= poll.due:
+                    jobs = self.filtered(users, partitions)
+                    if jobs:
+                        poll.start(self.measure, [replace(j) for j in jobs])
+        return changed
+
+    def visible(self, users, partitions):
+        result = []
+        for j in self.filtered(users, partitions):
+            row = replace(j, mem_reserved_kib=self.reservations.get(j.key))
+            sample = self.cache.get(j.key)
+            if sample:
+                for field in METRICS:
+                    setattr(row, field, getattr(sample, field))
+                row.sampled = sample.sampled
+                row.interval_cpu = sample.interval_cpu
+                row.mem_per_cpu_kib = (row.mem_total_kib / row.cpus
+                                       if row.cpus and row.mem_total_kib is not None else None)
+                poll = self.sources["stats"]
+                row.stale = bool(sample.stale or poll.error or
+                                 time.time() - row.sampled > 2 * poll.interval + 10)
+            if row.mem_reserved_kib is not None and (
+                    self.sources["memres"].error or j.key in self.missing_reservations):
+                row.stale = True
+            result.append(row)
+        return result
+
+    def status(self):
+        errors = [f"{k} stale: {p.error}" for k, p in self.sources.items() if p.error]
+        if self.missing_reservations:
+            errors.append("Partial MEMRES data")
+        if errors:
+            return " | ".join(errors)
+        return "  ".join(f"{k} {int(time.monotonic() - p.success)}s ago"
+                         if p.success is not None else f"{k} ..."
+                         for k, p in self.sources.items() if p.busy or p.success is not None)
+
+    def refresh(self):
+        for poll in self.sources.values():
+            poll.due = 0
+
+
+SNAPSHOT = "slurmtop.json"
+
+
+def publish(directory, samples, interval):
+    """Publish only allocation identity and measurements, never job names."""
+    info = os.stat(directory)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise QueryError("Collector directory must be owned by the writer and not group/world writable")
+    records = []
+    for j in samples:
+        if j.sampled is not None:
+            records.append(dict(key=j.key, sampled=j.sampled, interval_cpu=j.interval_cpu,
+                                **{field: getattr(j, field) for field in METRICS}))
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as out:
+        try:
+            json.dump(dict(version=1, created=time.time(), interval=interval, jobs=records),
+                      out, allow_nan=False)
+            out.flush()
+            os.fchmod(out.fileno(), 0o640)
+            os.replace(out.name, os.path.join(directory, SNAPSHOT))
+        finally:
+            if os.path.exists(out.name):
+                os.unlink(out.name)
+
+
+def read_snapshot(directory, jobs):
+    path = os.path.join(directory, SNAPSHOT)
+    with open(path, encoding="utf-8") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o022):
+            raise QueryError("Untrusted collector file")
+        data = json.load(source)
+    age = time.time() - data["created"]
+    if (data["version"] != 1 or not 0.2 <= data["interval"] <= 86400
+            or not -5 <= age <= 2 * data["interval"] + 10):
+        raise QueryError("Expired or incompatible collector file")
+    index = {j.key: j for j in jobs}
+    for record in data["jobs"]:
+        j = index.get(tuple(record["key"]))
+        if j is None:
+            continue
+        for field in (*METRICS, "sampled"):
+            value = record[field]
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise QueryError("Invalid collector metric")
+            setattr(j, field, value)
+        j.interval_cpu = record["interval_cpu"]
+    return jobs
+
+
+def collect(directory, interval, once):
+    monitor = Monitor("running", DEFAULT_INTERVAL, interval)
+    while True:
+        try:
+            monitor.set_jobs(read_jobs("RUNNING"))
+            samples = monitor.measure([replace(j) for j in monitor.jobs])
+            monitor.set_stats(samples)
+            publish(directory, samples, interval)
+        except (OSError, ValueError, QueryError) as error:
+            print(f"Collector failed: {error}", file=sys.stderr)
+            if once:
+                return 1
+        if once:
+            return 0
+        time.sleep(interval)
+
+
+COLORS = {}
+
+
+def setup_colors(enabled):
+    COLORS.clear()
+    if enabled and curses.has_colors():
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            for index, color in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW,
+                                            curses.COLOR_RED), 1):
+                curses.init_pair(index, color, -1)
+                COLORS[index] = curses.color_pair(index)
+        except curses.error:
+            COLORS.clear()
+
+
+def usage_color(percent):
+    if percent is None:
+        return 0
+    return COLORS.get(3 if percent >= 90 else 2 if percent >= 70 else 1, 0)
+
+
+def cursor(visible):
+    try:
+        curses.curs_set(int(visible))
+    except curses.error:
+        pass
+
+
 def safe_addstr(win, y, x, text, attr=0):
     try:
         height, width = win.getmaxyx()
@@ -444,7 +775,8 @@ def safe_addstr(win, y, x, text, attr=0):
 def prompt(stdscr, message):
     height, width = stdscr.getmaxyx()
     curses.echo()
-    curses.curs_set(1)
+    cursor(True)
+    stdscr.timeout(-1)
     try:
         stdscr.move(height - 1, 0)
         stdscr.clrtoeol()
@@ -461,10 +793,8 @@ def prompt(stdscr, message):
         return ""
     finally:
         curses.noecho()
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
+        cursor(False)
+        stdscr.timeout(100)
 
 
 def choose_node_columns(width, nodes):
@@ -474,7 +804,7 @@ def choose_node_columns(width, nodes):
 
     max_cores = max(n.total for n in nodes)
     # Enough width to show name, state, all core symbols (up to 64), and counts.
-    desired_cell = NODE_NAME_WIDTH + STATE_WIDTH + min(max_cores, 64) + 18
+    desired_cell = NODE_NAME_WIDTH + STATE_WIDTH + min(max_cores, 64) + 39
     desired_cell = max(48, desired_cell)
 
     return max(1, min(4, len(nodes), width // desired_cell))
@@ -525,16 +855,20 @@ def draw_nodes(stdscr, nodes, top, bottom, scroll, focused):
             cores = node_core_string(node)
             prefix = f"{node.name:<{NODE_NAME_WIDTH}} {node.state:<{STATE_WIDTH}} "
             suffix = f" {node.allocated}/{node.idle}/{node.other}/{node.total}"
+            if node.memory_mib is not None:
+                total = human_memory(node.memory_mib * 1024)
+                free = human_memory(node.free_mib * 1024) if node.free_mib is not None else "-"
+                suffix += f" free {free}/{total}"
             available = max(0, cell_width - len(prefix) - len(suffix) - 1)
 
             if len(cores) > available:
                 cores = cores[:max(0, available - 3)] + ("..." if available >= 3 else "")
 
             line = (prefix + cores + suffix)[:max(0, cell_width - 1)]
-            attr = curses.A_NORMAL
+            attr = usage_color(100 * node.allocated / node.total if node.total else None)
             state = normalize_state(node.state)
             if "down" in state or "fail" in state or "drain" in state:
-                attr |= curses.A_BOLD
+                attr = curses.A_BOLD | COLORS.get(3, 0)
 
             safe_addstr(stdscr, y, x, line, attr)
 
@@ -560,9 +894,9 @@ def sort_jobs(jobs, sort_field, descending):
     if sort_field == "time":
         getter = lambda j: parse_slurm_time(j.elapsed)
     elif sort_field == "cpu":
-        getter = lambda j: j.cpu_percent
+        getter = lambda j: j.cpus if j.state == "PENDING" else j.cpu_percent
     elif sort_field == "memory":
-        getter = lambda j: j.mem_total_kib
+        getter = lambda j: j.mem_reserved_kib if j.state == "PENDING" else j.mem_total_kib
     else:
         return list(jobs)
 
@@ -587,7 +921,7 @@ def sort_label(sort_field, descending):
 
 
 def draw_jobs(stdscr, jobs, top, bottom, scroll, focused, pending,
-              sort_field, sort_desc):
+              sort_field, sort_desc, selected=None):
     if bottom <= top:
         return scroll, 0
 
@@ -599,58 +933,76 @@ def draw_jobs(stdscr, jobs, top, bottom, scroll, focused, pending,
         title_attr |= curses.A_REVERSE
     safe_addstr(stdscr, top, 0, f" {title} " if focused else title, title_attr)
 
+    id_width = max([10] + [len(j.jobid) for j in jobs])
+    gpu = any(j.gpu_percent is not None or j.gpu_mem_kib is not None for j in jobs)
     if pending:
         header = (
-            f"{'JOBID':>10} {'USER':<10} {'PARTITION':<12} {'NAME':<18} "
+            f"{'JOBID':>{id_width}} {'USER':<10} {'PARTITION':<12} {'NAME':<18} "
             f"{'STATE':<8} {'TIME':>10} {'N':>3} {'CPU':>4} {'MEMRES':>8} REASON"
         )
     else:
         header = (
-            f"{'JOBID':>10} {'USER':<10} {'PARTITION':<12} {'NAME':<18} "
+            f"{'JOBID':>{id_width}} {'USER':<10} {'PARTITION':<12} {'NAME':<18} "
             f"{'TIME':>10} {'N':>3} {'CPU':>4} {'CPU%':>6} "
             f"{'MEM':>8} {'MEM/CPU':>8} {'MAXRSS':>8} {'MEMRES':>8} NODELIST"
         )
 
-    safe_addstr(stdscr, top + 1, 0, header, curses.A_REVERSE)
+    if gpu:
+        header = header.replace(" NODELIST", "   GPU%   GPUMEM NODELIST")
+    safe_addstr(stdscr, top + 1, 0, " " + header, curses.A_REVERSE)
 
-    sorted_jobs = sort_jobs(jobs, sort_field, sort_desc)
     first_row = top + 2
     available_rows = max(0, bottom - first_row + 1)
-    max_scroll = max(0, len(sorted_jobs) - available_rows)
+    max_scroll = max(0, len(jobs) - available_rows)
     scroll = min(max(0, scroll), max_scroll)
 
     y = first_row
-    for job in sorted_jobs[scroll:scroll + available_rows]:
+    for job in jobs[scroll:scroll + available_rows]:
         if pending:
             line = (
-                f"{job.jobid:>10.10} {job.user:<10.10} {job.partition:<12.12} "
+                f"{job.jobid:>{id_width}} {job.user:<10.10} {job.partition:<12.12} "
                 f"{job.name:<18.18} {job.state:<8.8} {job.elapsed:>10.10} "
                 f"{job.nodes:>3} {job.cpus:>4} "
                 f"{human_memory(job.mem_reserved_kib):>8} {job.reason_or_nodelist}"
             )
         else:
             cpu_percent = "-" if job.cpu_percent is None else f"{job.cpu_percent:.1f}"
+            gpu_percent = "-" if job.gpu_percent is None else f"{job.gpu_percent:.1f}"
+            gpu_text = f"{gpu_percent:>6} {human_memory(job.gpu_mem_kib):>8} " if gpu else ""
             line = (
-                f"{job.jobid:>10.10} {job.user:<10.10} {job.partition:<12.12} "
+                f"{job.jobid:>{id_width}} {job.user:<10.10} {job.partition:<12.12} "
                 f"{job.name:<18.18} {job.elapsed:>10.10} {job.nodes:>3} {job.cpus:>4} "
                 f"{cpu_percent:>6} {human_memory(job.mem_total_kib):>8} "
                 f"{human_memory(job.mem_per_cpu_kib):>8} "
                 f"{human_memory(job.max_rss_kib):>8} "
-                f"{human_memory(job.mem_reserved_kib):>8} {job.reason_or_nodelist}"
+                f"{human_memory(job.mem_reserved_kib):>8} {gpu_text}{job.reason_or_nodelist}"
             )
-        safe_addstr(stdscr, y, 0, line)
+        attr = curses.A_REVERSE if job.key == selected else 0
+        if job.stale:
+            line = "~" + line
+            attr |= curses.A_DIM
+        else:
+            line = " " + line
+        safe_addstr(stdscr, y, 0, line, attr)
+        if not pending:
+            for field, percent in [("CPU%", job.cpu_percent),
+                                   ("MEM", 100 * job.mem_total_kib / job.mem_reserved_kib
+                                    if job.mem_reserved_kib and job.mem_total_kib is not None else None)]:
+                end = header.index(field) + len(field) + 1
+                start = end - (6 if field == "CPU%" else 8)
+                safe_addstr(stdscr, y, start, line[start:end], attr | usage_color(percent))
         y += 1
 
     _, width = stdscr.getmaxyx()
     if max_scroll > 0:
-        pos = f"[{scroll + 1}-{min(scroll + available_rows, len(sorted_jobs))}/{len(sorted_jobs)}]"
+        pos = f"[{scroll + 1}-{min(scroll + available_rows, len(jobs))}/{len(jobs)}]"
         safe_addstr(stdscr, top, max(0, width - len(pos) - 2), pos, curses.A_DIM)
 
     return scroll, max_scroll
 
 
 def draw_screen(stdscr, mode, nodes, jobs, node_scroll, job_scroll, focus,
-                user_filter, partition_filter, interval, sort_field, sort_desc):
+                user_filter, partition_filter, interval, sort_field, sort_desc, status, selected):
     stdscr.erase()
     height, _ = stdscr.getmaxyx()
 
@@ -667,6 +1019,7 @@ def draw_screen(stdscr, mode, nodes, jobs, node_scroll, job_scroll, focus,
         header += "   [" + " ".join(filter_text) + "]"
     safe_addstr(stdscr, 0, 0, header, curses.A_BOLD)
 
+    safe_addstr(stdscr, 1, 0, status, curses.A_DIM)
     content_top = 2
     content_bottom = height - 2
     node_max_scroll = 0
@@ -682,7 +1035,7 @@ def draw_screen(stdscr, mode, nodes, jobs, node_scroll, job_scroll, focus,
             stdscr, nodes, content_top, node_bottom, node_scroll, focus == "nodes")
         job_scroll, job_max_scroll = draw_jobs(
             stdscr, jobs, job_top, content_bottom, job_scroll, focus == "jobs",
-            False, sort_field, sort_desc)
+            False, sort_field, sort_desc, selected)
 
     elif mode == "nodes":
         node_scroll, node_max_scroll = draw_nodes(
@@ -691,20 +1044,18 @@ def draw_screen(stdscr, mode, nodes, jobs, node_scroll, job_scroll, focus,
     elif mode == "running":
         job_scroll, job_max_scroll = draw_jobs(
             stdscr, jobs, content_top, content_bottom, job_scroll, True,
-            False, sort_field, sort_desc)
+            False, sort_field, sort_desc, selected)
 
     elif mode == "queued":
         job_scroll, job_max_scroll = draw_jobs(
             stdscr, jobs, content_top, content_bottom, job_scroll, True,
-            True, sort_field, sort_desc)
+            True, sort_field, sort_desc, selected)
 
+    footer = "q quit | r refresh | arrows/Pg/Home/End"
+    if mode != "nodes":
+        footer = "q quit | Enter details | r refresh | u/p filters | c/m/t/j/s sort | arrows/Pg/Home/End"
     if mode == "dashboard":
-        footer = "q quit | Tab focus | u user | p partition | c CPU-sort | m MEM-sort | t time-sort | j job-sort | s Slurm-sort | arrows/Pg/Home/End scroll | r refresh"
-    elif mode in ("running", "queued"):
-        footer = "q quit | u user | p partition | c CPU-sort | m MEM-sort | t time-sort | j job-sort | s Slurm-sort | arrows/Pg/Home/End scroll | r refresh"
-    else:
-        footer = "q quit | arrows/PgUp/PgDn/Home/End scroll | r refresh"
-
+        footer = "Tab focus | " + footer
     footer += f" | {interval:g}s"
     safe_addstr(stdscr, height - 1, 0, footer, curses.A_REVERSE)
     stdscr.refresh()
@@ -712,155 +1063,187 @@ def draw_screen(stdscr, mode, nodes, jobs, node_scroll, job_scroll, focus,
     return node_scroll, job_scroll, node_max_scroll, job_max_scroll
 
 
-def curses_main(stdscr, interval, mode):
-    curses.curs_set(0)
+def draw_detail(screen, j, status, scroll):
+    screen.erase()
+    height, width = screen.getmaxyx()
+    cpu = "-" if j.cpu_percent is None else f"{j.cpu_percent:.1f}%"
+    gpu = "-" if j.gpu_percent is None else f"{j.gpu_percent:.1f}%"
+    age = "-" if j.sampled is None else f"{int(time.time() - j.sampled)}s ago"
+    rows = [
+        ("Job ID", j.jobid), ("Allocation ID", j.stats_jobid or "-"),
+        ("Job name", j.name), ("Owner", j.user), ("Partition", j.partition),
+        ("State", j.state), ("Elapsed", j.elapsed), ("Nodes", j.nodes),
+        ("Reason" if j.state == "PENDING" else "Node list", j.reason_or_nodelist),
+        ("CPUs", j.cpus), ("CPU interval" if j.interval_cpu else "CPU average", cpu),
+        ("Memory", human_memory(j.mem_total_kib)),
+        ("Per CPU", human_memory(j.mem_per_cpu_kib)),
+        ("Max task RSS", human_memory(j.max_rss_kib)),
+        ("Reserved", human_memory(j.mem_reserved_kib)),
+        ("GPU% total", gpu), ("GPU memory", human_memory(j.gpu_mem_kib)),
+        ("Sample", age + (" (stale)" if j.stale else "")),
+    ]
+    lines = []
+    for label, value in rows:
+        line = f"{label:<15} {value}"
+        size = max(1, width - 1)
+        lines.extend(line[i:i+size] for i in range(0, len(line), size))
+    available = max(0, height - 3)
+    scroll = min(max(scroll, 0), max(0, len(lines) - available))
+    safe_addstr(screen, 0, 0, "JOB DETAILS", curses.A_REVERSE)
+    safe_addstr(screen, 1, 0, status, curses.A_DIM)
+    for y, line in enumerate(lines[scroll:scroll + available], 2):
+        safe_addstr(screen, y, 0, line)
+    safe_addstr(screen, height - 1, 0, "Enter/Esc back | arrows scroll | q quit", curses.A_REVERSE)
+    screen.refresh()
+    return scroll
+
+
+def curses_main(stdscr, interval, mode, stats_interval=30, snapshot=None, color=True):
+    cursor(False)
     curses.noecho()
     curses.cbreak()
     stdscr.keypad(True)
-    stdscr.nodelay(True)
-
-    user_filter = None
-    partition_filter = None
-    node_scroll = 0
-    job_scroll = 0
+    stdscr.timeout(100)
+    setup_colors(color)
+    monitor = Monitor(mode, interval, stats_interval, snapshot)
+    users = partitions = selected = detail = None
+    node_scroll = job_scroll = position = detail_scroll = node_max = 0
     focus = "jobs" if mode in ("running", "queued") else "nodes"
-
-    sort_field = "slurm"
-    sort_desc = False
-
-    nodes = []
+    field, descending = "slurm", False
+    sorts = {"c": "cpu", "m": "memory", "t": "time", "j": "jobid", "s": "slurm"}
+    dirty = True
+    last_second = None
     jobs = []
-    last_update = 0.0
-    node_max_scroll = 0
-    job_max_scroll = 0
-
     while True:
-        now = time.monotonic()
-        if now - last_update >= interval:
-            if mode in ("dashboard", "nodes"):
-                nodes = read_nodes()
-            if mode in ("dashboard", "running"):
-                jobs = read_jobs("RUNNING", user_filter, partition_filter)
-            elif mode == "queued":
-                jobs = read_jobs("PENDING", user_filter, partition_filter)
-            last_update = now
-
-        node_scroll, job_scroll, node_max_scroll, job_max_scroll = draw_screen(
-            stdscr, mode, nodes, jobs, node_scroll, job_scroll, focus,
-            user_filter, partition_filter, interval, sort_field, sort_desc)
-
+        dirty |= monitor.tick(users, partitions)
+        second = int(time.monotonic())
+        # Re-evaluate the stale marker even when every worker is blocked.
+        if not dirty and second != last_second and "stats" in monitor.sources:
+            limit = 2 * stats_interval + 10
+            dirty = any(not j.stale and j.sampled is not None
+                        and time.time() - j.sampled > limit for j in jobs)
+        if dirty:
+            jobs = sort_jobs(monitor.visible(users, partitions), field, descending)
+            position = next((i for i, j in enumerate(jobs) if j.key == selected),
+                            min(position, max(0, len(jobs) - 1)))
+            selected = jobs[position].key if jobs else None
+            if detail != selected:
+                detail = None
+        if dirty or second != last_second:
+            height = stdscr.getmaxyx()[0]
+            rows = height - 5
+            if mode == "dashboard":
+                rows -= max(4, max(6, height - 3) // 2)
+            page = max(1, rows)
+            job_scroll = max(0, min(position, max(job_scroll, position - page + 1)))
+            if detail:
+                detail_scroll = draw_detail(stdscr, jobs[position], monitor.status(), detail_scroll)
+            else:
+                node_scroll, job_scroll, node_max, _ = draw_screen(
+                    stdscr, mode, monitor.nodes, jobs, node_scroll, job_scroll, focus,
+                    users, partitions, interval, field, descending, monitor.status(),
+                    selected if focus == "jobs" else None)
+            dirty = False
+            last_second = second
         key = stdscr.getch()
         if key == -1:
-            time.sleep(0.05)
             continue
-
-        if key in (ord("q"), ord("Q")):
-            break
+        char = chr(key).lower() if 0 <= key < 128 else ""
+        if char == "q":
+            return
+        dirty = True
+        if char == "r":
+            monitor.refresh()
+        elif key in (10, 13, curses.KEY_ENTER, 27):
+            if detail:
+                detail = None
+            elif selected and key != 27:
+                focus = "jobs"
+                detail = selected
+                detail_scroll = 0
+        elif key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_NPAGE,
+                     curses.KEY_PPAGE, curses.KEY_HOME, curses.KEY_END):
+            step = page
+            if detail:
+                step = max(1, height - 3)
+            elif focus == "nodes" and mode == "dashboard":
+                step = max(1, max(4, (height - 3) // 2) - 2)
+            delta = {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_NPAGE: step,
+                     curses.KEY_PPAGE: -step, curses.KEY_HOME: -sys.maxsize,
+                     curses.KEY_END: sys.maxsize}[key]
+            if detail:
+                detail_scroll += delta
+            elif focus == "nodes":
+                node_scroll = max(0, min(node_max, node_scroll + delta))
+            else:
+                position = max(0, min(len(jobs) - 1, position + delta))
+                selected = None
+        elif detail:
+            continue
         elif key == 9 and mode == "dashboard":
             focus = "jobs" if focus == "nodes" else "nodes"
-        elif key in (ord("u"), ord("U")) and mode != "nodes":
-            value = prompt(stdscr, "User filter (comma separated; empty = all): ")
-            user_filter = ({x.strip() for x in value.split(",") if x.strip()}
-                           if value else None)
-            job_scroll = 0
-            last_update = 0
-        elif key in (ord("p"), ord("P")) and mode != "nodes":
-            value = prompt(stdscr, "Partition filter (comma separated; empty = all): ")
-            partition_filter = ({x.strip() for x in value.split(",") if x.strip()}
-                                if value else None)
-            job_scroll = 0
-            last_update = 0
-        elif key in (ord("r"), ord("R")):
-            last_update = 0
-
-        elif key in (ord("c"), ord("C")) and mode != "nodes":
-            sort_desc = (not sort_desc) if sort_field == "cpu" else True
-            sort_field = "cpu"
-            job_scroll = 0
-        elif key in (ord("m"), ord("M")) and mode != "nodes":
-            sort_desc = (not sort_desc) if sort_field == "memory" else True
-            sort_field = "memory"
-            job_scroll = 0
-        elif key in (ord("t"), ord("T")) and mode != "nodes":
-            sort_desc = (not sort_desc) if sort_field == "time" else True
-            sort_field = "time"
-            job_scroll = 0
-        elif key in (ord("j"), ord("J")) and mode != "nodes":
-            sort_desc = (not sort_desc) if sort_field == "jobid" else False
-            sort_field = "jobid"
-            job_scroll = 0
-        elif key in (ord("s"), ord("S")) and mode != "nodes":
-            sort_field = "slurm"
-            sort_desc = False
-            job_scroll = 0
-
-        elif key == curses.KEY_DOWN:
-            if focus == "nodes":
-                node_scroll = min(node_scroll + 1, node_max_scroll)
+        elif char in ("u", "p") and mode != "nodes":
+            label = "User" if char == "u" else "Partition"
+            value = prompt(stdscr, label + " filter (comma separated, empty = all): ")
+            values = {x.strip() for x in value.split(",") if x.strip()} or None
+            if char == "u":
+                users = values
             else:
-                job_scroll = min(job_scroll + 1, job_max_scroll)
-        elif key == curses.KEY_UP:
-            if focus == "nodes":
-                node_scroll = max(0, node_scroll - 1)
-            else:
-                job_scroll = max(0, job_scroll - 1)
-        elif key == curses.KEY_NPAGE:
-            step = max(1, stdscr.getmaxyx()[0] // 2)
-            if focus == "nodes":
-                node_scroll = min(node_scroll + step, node_max_scroll)
-            else:
-                job_scroll = min(job_scroll + step, job_max_scroll)
-        elif key == curses.KEY_PPAGE:
-            step = max(1, stdscr.getmaxyx()[0] // 2)
-            if focus == "nodes":
-                node_scroll = max(0, node_scroll - step)
-            else:
-                job_scroll = max(0, job_scroll - step)
-        elif key == curses.KEY_HOME:
-            if focus == "nodes":
-                node_scroll = 0
-            else:
-                job_scroll = 0
-        elif key == curses.KEY_END:
-            if focus == "nodes":
-                node_scroll = node_max_scroll
-            else:
-                job_scroll = job_max_scroll
-        elif key == curses.KEY_RESIZE:
-            pass
+                partitions = values
+            job_scroll = position = 0
+            selected = None
+        elif char in sorts and mode != "nodes":
+            descending = not descending if field == sorts[char] else char in ("c", "m", "t")
+            field = sorts[char]
+            job_scroll = position = 0
+            selected = None
 
 
 def main():
     parser = argparse.ArgumentParser(description="Interactive Slurm cluster monitor")
-    parser.add_argument(
-        "-i", "--interval", type=float, default=DEFAULT_INTERVAL,
-        help=f"refresh interval in seconds (default: {DEFAULT_INTERVAL})")
-
+    parser.add_argument("-i", "--interval", type=float, default=DEFAULT_INTERVAL,
+                        help="node and queue refresh interval in seconds (default: 2)")
+    parser.add_argument("--stats-interval", type=float, default=30,
+                        help="statistics interval in seconds (default: 30)")
+    parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--snapshot", metavar="DIR", help="read collector data instead of sstat")
+    parser.add_argument("--once", action="store_true", help="publish once with --collect")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-r", "--running", action="store_true", help="show running jobs only")
     group.add_argument("-q", "--queued", action="store_true", help="show queued/pending jobs only")
     group.add_argument("-n", "--nodes", action="store_true", help="show node overview only")
-
+    group.add_argument("--collect", metavar="DIR", help="publish statistics in a trusted directory")
     args = parser.parse_args()
-    if args.interval < 0.2:
-        parser.error("refresh interval must be >= 0.2 seconds")
+    for seconds in (args.interval, args.stats_interval):
+        if not 0.2 <= seconds <= 86400:
+            parser.error("intervals must be between 0.2 and 86400 seconds")
+    if args.once and not args.collect:
+        parser.error("--once requires --collect")
+    if args.snapshot and (args.collect or args.nodes or args.queued):
+        parser.error("--snapshot requires the dashboard or running view")
 
-    if args.running:
-        mode = "running"
-    elif args.queued:
-        mode = "queued"
-    elif args.nodes:
-        mode = "nodes"
-    else:
-        mode = "dashboard"
-
-    required = ["sinfo", "squeue", "sstat"]
+    mode = ("running" if args.running or args.collect else "queued" if args.queued
+            else "nodes" if args.nodes else "dashboard")
+    required = []
+    if mode in ("nodes", "dashboard"):
+        required.append("sinfo")
+    if mode != "nodes":
+        required.append("squeue")
+    if mode in ("running", "dashboard") and not args.snapshot:
+        required.append("sstat")
     missing = [cmd for cmd in required if shutil.which(cmd) is None]
     if missing:
         parser.error("missing Slurm commands: " + ", ".join(missing))
-
-    curses.wrapper(curses_main, args.interval, mode)
+    if args.collect:
+        return collect(args.collect, args.stats_interval, args.once)
+    curses.wrapper(curses_main, args.interval, mode, args.stats_interval,
+                   args.snapshot, not args.no_color and "NO_COLOR" not in os.environ)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    finally:
+        stop_commands()
